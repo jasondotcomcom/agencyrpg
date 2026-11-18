@@ -10,11 +10,17 @@ import type {
   MemeData,
 } from '../types/chat';
 import { getInitialMessages, getCampaignEventMessages } from '../data/chatMessages';
-import { getAmbientPool } from '../data/ambientMessages';
+import { getAmbientPool, chainId, chainHasPat } from '../data/ambientMessages';
+import type { AmbientMessage } from '../data/ambientMessages';
 import { generateMemeImage, MEME_COOKING_MESSAGES } from '../utils/memeImageGenerator';
 import { usePageVisibility } from '../hooks/usePageVisibility';
 import { filterIncomingMessage } from '../utils/layoffsChat';
 import { useWindowContext } from './WindowContext';
+import { usePlayerContext } from './PlayerContext';
+import { pickUnseen, recordSpeaker, recordGameEvent, noteAmbientThread, patAllowed } from '../utils/chatMemory';
+import { setChatGameSnapshot } from '../utils/chatGameState';
+import { generateAmbientThread, pickHook, scriptedStateThread, STATE_SHARE } from '../utils/chatEngine';
+import type { AmbientLine } from '../utils/chatEngine';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -152,6 +158,31 @@ function chatReducer(state: ChatState, action: ChatAction): ChatState {
   }
 }
 
+// ─── Game events → chat memory ─────────────────────────────────────────────────
+// So later banter (and replies) can reference what happened.
+
+function recordChatEvent(event: ChatCampaignEvent, ctx: ChatEventContext): void {
+  const name = ctx.campaignName ? `"${ctx.campaignName}"` : 'the campaign';
+  switch (event) {
+    case 'BRIEF_ACCEPTED': recordGameEvent(event, `Took on a new brief from ${ctx.clientName}`); break;
+    case 'NEW_BRIEF_ARRIVED': recordGameEvent(event, `A new brief arrived from ${ctx.clientName}`); break;
+    case 'BRIEF_DECLINED': recordGameEvent(event, `Turned down the ${ctx.clientName} brief${ctx.isSketchyClient ? ' (a sketchy client)' : ''}`); break;
+    case 'SKETCHY_BRIEF_ACCEPTED': recordGameEvent(event, `Took the sketchy ${ctx.clientName} brief for the money`); break;
+    case 'CONCEPT_CHOSEN': recordGameEvent(event, `Picked the concept${ctx.conceptName ? ` "${ctx.conceptName}"` : ''} for ${ctx.clientName}`); break;
+    case 'CAMPAIGN_SCORED_WELL':
+    case 'CAMPAIGN_SCORED_POORLY':
+      if (typeof ctx.score === 'number') {
+        recordGameEvent(event, `${name} for ${ctx.clientName} scored ${ctx.score}/100${event === 'CAMPAIGN_SCORED_POORLY' ? ' — the client was unhappy' : ''}`);
+        setChatGameSnapshot({ lastScore: { campaignName: ctx.campaignName ?? 'the campaign', clientName: ctx.clientName, score: ctx.score, at: Date.now() } });
+      }
+      break;
+    case 'AWARD_WON': recordGameEvent(event, `${name} won ${ctx.awardName ?? 'an award'}`); break;
+    case 'LEVEL_UP': recordGameEvent(event, `The agency moved up to ${ctx.tierName ?? 'a new tier'}`); break;
+    case 'HR_WARNING': recordGameEvent(event, 'HR issued a warning'); break;
+    default: break;
+  }
+}
+
 // ─── Context ──────────────────────────────────────────────────────────────────
 
 interface ChatContextValue extends ChatState {
@@ -218,92 +249,153 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Ambient casual channel messages — periodic banter in #food, #memes, #haiku, #random
+  // Keep the latest state in refs so the long-lived ambient loop can read it.
+  const { playerName } = usePlayerContext();
+  const playerNameRef = useRef(playerName ?? 'there');
+  useEffect(() => { playerNameRef.current = playerName ?? 'there'; }, [playerName]);
+  const messagesRef = useRef<ChatMessage[]>(state.messages);
+  const recordedCountRef = useRef(0);
   useEffect(() => {
-    const casualChannels: ChannelId[] = ['food', 'memes', 'haiku', 'random'];
-    const usedChains = new Map<string, Set<number>>();
+    messagesRef.current = state.messages;
+    // Track who has spoken so replies and ambient threads rotate through the team.
+    if (state.messages.length < recordedCountRef.current) recordedCountRef.current = 0;
+    state.messages.slice(recordedCountRef.current).forEach(m => {
+      if (!m.id.startsWith('seed-')) recordSpeaker(m.authorId);
+    });
+    recordedCountRef.current = state.messages.length;
+  }, [state.messages]);
+  useEffect(() => { setChatGameSnapshot({ morale: state.morale }); }, [state.morale]);
+
+  // ─── Ambient chat ──────────────────────────────────────────────────────────
+  // Every 45–90s one thread lands in one channel. Most threads are about what's
+  // actually happening in the game (briefs, deadlines, scores, awards, morale,
+  // time of day) — generated live when the tab is visible, otherwise from
+  // state-aware templates. The rest come from each channel's scripted pool,
+  // which never repeats a thread until the pool is exhausted (tracked in save
+  // state, reset on New Game). Pat shows up in at most one in five threads.
+  useEffect(() => {
+    const channelWeights: Array<[ChannelId, number]> = [
+      ['general', 0.25], ['creative', 0.15], ['random', 0.2], ['food', 0.15], ['memes', 0.1], ['haiku', 0.15],
+    ];
+    let lastChannel: ChannelId | null = null;
+    let stopped = false;
 
     function pickChannel(): ChannelId {
-      return casualChannels[Math.floor(Math.random() * casualChannels.length)];
+      const options = channelWeights.filter(([c]) => c !== lastChannel);
+      const total = options.reduce((a, [, w]) => a + w, 0);
+      let roll = Math.random() * total;
+      for (const [c, w] of options) { roll -= w; if (roll <= 0) return c; }
+      return options[0][0];
     }
 
-    function scheduleNext() {
-      const delay = 45000 + Math.random() * 45000; // 45-90 seconds
-      const timer = setTimeout(() => {
-        timersRef.current.delete(timer);
-        const channel = pickChannel();
-        const pool = getAmbientPool(channel);
-        if (pool.length === 0) { scheduleNext(); return; }
+    function post(channel: ChannelId, lines: Array<AmbientMessage | AmbientLine>) {
+      let t = 0;
+      lines.forEach((msg, msgIdx) => {
+        const fixed = (msg as AmbientMessage).delayMs;
+        if (msgIdx > 0) t += fixed ?? (1400 + Math.min((msg.text?.length ?? 0) * 30, 3500) + Math.random() * 1500);
+        const msgTimer = setTimeout(() => {
+          timersRef.current.delete(msgTimer);
+          // Gate images behind visibility: if the player is looking at this
+          // channel right now, show the image immediately. Otherwise, defer it
+          // to pendingImageUrl so it lazy-loads when scrolled into view.
+          const playerIsWatching =
+            isPageVisibleRef.current &&
+            isChatActiveRef.current &&
+            activeChannelRef.current === channel;
+          const imageUrl = (msg as AmbientMessage).imageUrl;
+          const imageFields: Partial<ChatMessage> = {};
+          if (imageUrl) {
+            if (playerIsWatching) imageFields.imageUrl = imageUrl;
+            else imageFields.pendingImageUrl = imageUrl;
+          }
+          const tableData = (msg as AmbientMessage).tableData;
+          const emoji = (msg as AmbientLine).emoji;
+          const reactions = (msg as AmbientMessage).reactions ?? (emoji ? [{ emoji, count: 1 }] : []);
+          dispatch({
+            type: 'ADD_MESSAGE',
+            payload: {
+              id: `ambient-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              channel,
+              authorId: msg.authorId,
+              text: msg.text ?? '',
+              timestamp: Date.now(),
+              reactions,
+              isRead: false,
+              ...imageFields,
+              ...(tableData ? { tableData } : {}),
+              ...(msg.memeData ? { memeData: msg.memeData } : {}),
+            },
+          });
+        }, t);
+        timersRef.current.add(msgTimer);
+      });
+    }
 
-        // Track used chains per channel
-        if (!usedChains.has(channel)) usedChains.set(channel, new Set());
-        const used = usedChains.get(channel)!;
+    /** Scripted pool thread, with Pat lines dropped unless Pat is due. */
+    function scriptedPoolThread(channel: ChannelId): { lines: AmbientMessage[]; pat: boolean } | null {
+      const pool = getAmbientPool(channel);
+      const allowPat = patAllowed() && Math.random() < 0.35;
+      const chain = pickUnseen(`pool:${channel}`, pool, c => chainId(channel, c), c => allowPat || !chainHasPat(c) || c.messages.some(m => m.authorId !== 'hr'));
+      if (!chain) return null;
+      const lines = allowPat ? chain.messages : chain.messages.filter(m => m.authorId !== 'hr');
+      if (lines.length === 0) return null;
+      return { lines, pat: lines.some(m => m.authorId === 'hr') };
+    }
 
-        // Find unused chain
-        const availableIndices = pool.map((_, i) => i).filter(i => !used.has(i));
-        if (availableIndices.length === 0) {
-          used.clear(); // Reset when all used
-          scheduleNext();
+    async function runThread() {
+      const channel = pickChannel();
+      lastChannel = channel;
+      const stateDriven = Math.random() < (STATE_SHARE[channel] ?? 0.5);
+      const hook = stateDriven ? pickHook(channel) : null;
+
+      // 1) Live, state-aware thread (only while someone is actually looking —
+      //    no model calls for a backgrounded tab).
+      if (isPageVisibleRef.current) {
+        const recent = messagesRef.current
+          .filter(m => m.channel === channel)
+          .slice(-15)
+          .map(m => ({ authorId: m.authorId, text: m.text || (m.memeData ? `[meme: ${m.memeData.items.join(' / ')}]` : '') }));
+        const live = await generateAmbientThread({ channel, playerName: playerNameRef.current, recent, hook });
+        if (stopped) return;
+        if (live) {
+          post(channel, live.lines);
+          noteAmbientThread(live.includedPat);
           return;
         }
+      }
 
-        const chainIdx = availableIndices[Math.floor(Math.random() * availableIndices.length)];
-        used.add(chainIdx);
+      // 2) Offline / API failed: state template if this was a state thread.
+      if (hook) {
+        const lines = scriptedStateThread(hook, playerNameRef.current);
+        if (lines) {
+          post(channel, lines);
+          noteAmbientThread(false);
+          return;
+        }
+      }
 
-        const chain = pool[chainIdx];
-        chain.messages.forEach((msg, msgIdx) => {
-          const msgDelay = msg.delayMs ?? (msgIdx === 0 ? 0 : 2000 + Math.random() * 2000);
-          const msgTimer = setTimeout(() => {
-            timersRef.current.delete(msgTimer);
-            // Gate images behind visibility: if the player is looking at this
-            // channel right now, show the image immediately. Otherwise, defer it
-            // to pendingImageUrl so it lazy-loads when scrolled into view.
-            const playerIsWatching =
-              isPageVisibleRef.current &&
-              isChatActiveRef.current &&
-              activeChannelRef.current === channel;
+      // 3) Scripted pool.
+      const scripted = scriptedPoolThread(channel);
+      if (scripted) {
+        post(channel, scripted.lines);
+        noteAmbientThread(scripted.pat);
+      }
+    }
 
-            const imageFields: Partial<ChatMessage> = {};
-            if (msg.imageUrl) {
-              if (playerIsWatching) {
-                imageFields.imageUrl = msg.imageUrl;
-              } else {
-                imageFields.pendingImageUrl = msg.imageUrl;
-              }
-            }
-
-            dispatch({
-              type: 'ADD_MESSAGE',
-              payload: {
-                id: `ambient-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                channel,
-                authorId: msg.authorId,
-                text: msg.text,
-                timestamp: Date.now(),
-                reactions: msg.reactions ?? [],
-                isRead: false,
-                ...imageFields,
-                ...(msg.tableData ? { tableData: msg.tableData } : {}),
-                ...(msg.memeData ? { memeData: msg.memeData } : {}),
-              },
-            });
-          }, msgDelay);
-          timersRef.current.add(msgTimer);
-        });
-
-        scheduleNext();
+    function scheduleNext(delay = 45000 + Math.random() * 45000) {
+      const timer = setTimeout(() => {
+        timersRef.current.delete(timer);
+        runThread().catch(() => { /* non-fatal */ }).finally(() => { if (!stopped) scheduleNext(); });
       }, delay);
       timersRef.current.add(timer);
     }
 
-    // Start after a short initial delay
-    const startTimer = setTimeout(scheduleNext, 15000);
-    timersRef.current.add(startTimer);
+    // First thread soon after load, so a returning player sees the chat pick up
+    // where the game is (deadlines, last result) rather than generic banter.
+    scheduleNext(10000 + Math.random() * 6000);
 
-    return () => {
-      // Cleanup handled by the main timer cleanup effect
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { stopped = true; };
+  }, []);
 
   const setActiveChannel = useCallback((channel: ChannelId) => {
     dispatch({ type: 'SET_ACTIVE_CHANNEL', payload: channel });
@@ -366,6 +458,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const triggerCampaignEvent = useCallback(
     (event: ChatCampaignEvent, context: ChatEventContext) => {
       const templates = getCampaignEventMessages(event, context, state.morale);
+      recordChatEvent(event, context);
 
       templates.forEach((template, index) => {
         const delay = 1000 + index * (2000 + Math.random() * 2000);

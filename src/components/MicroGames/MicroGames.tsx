@@ -1,3 +1,4 @@
+import { recordGameEvent } from '../../utils/chatMemory';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { TeamMember } from '../../types/campaign';
 import type { GamePhase, WaitPhase, GameDef, MechanicCategory, GameResultMeta } from './types';
@@ -451,6 +452,9 @@ export default function MicroGames({
 
     // Track achievements
     trackMiniGameAchievements(won, currentGame!, meta);
+
+    // Let team chat reference it later ("nice save on that one, Sam")
+    recordGameEvent('MINIGAME', `${won ? 'Nailed' : 'Fumbled'} a quick "${currentGame!.instruction}" mini-game while helping ${member.name.split(' ')[0]}`);
 
     setScore(s => ({ won: s.won + (won ? 1 : 0), total: s.total + 1 }));
     setLastResult({ won, msg });

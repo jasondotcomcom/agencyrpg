@@ -208,7 +208,7 @@ export const LAWSUIT_CHAT_DISTRACTIONS: Array<{ authorId: string; text: string }
 
 export const POSITIVE_CHAT_MESSAGES: Record<number, Array<{ authorId: string; text: string }>> = {
   20: [
-    { authorId: 'copywriter', text: 'Honestly? This is the best team I\'ve worked on. Thanks for making it that way.' },
+    { authorId: 'copywriter', text: 'Best team I\'ve worked on. Thanks for making it that way.' },
     { authorId: 'pm', text: 'I actually look forward to Mondays now. That\'s never happened before.' },
   ],
   40: [

@@ -1,197 +1,51 @@
-import type { ChatMessage, ChatCampaignEvent, ChatEventContext, MessageTemplate, MoraleLevel } from '../types/chat';
+import type { ChannelId, ChatMessage, ChatCampaignEvent, ChatEventContext, MessageTemplate, MoraleLevel } from '../types/chat';
+import { getAmbientPool, chainId, chainHasPat } from './ambientMessages';
+import type { AmbientChain } from './ambientMessages';
+import { pickUnseen } from '../utils/chatMemory';
 
 // ─── Seed Messages ────────────────────────────────────────────────────────────
-// These appear when the app first loads to make chat feel lived-in
+// Openers that make chat feel lived-in on load. Drawn from each channel's
+// scripted pool with seen-tracking (chatMemory), so a chain never shows up
+// again — as an opener or as ambient chat — until the whole pool has been used.
+// Tracking is saved with the game and cleared on New Game.
+
+const SEED_CHANNELS: ChannelId[] = ['general', 'creative', 'random', 'food', 'memes', 'haiku'];
 
 export function getInitialMessages(): ChatMessage[] {
   const now = Date.now();
+  const out: ChatMessage[] = [];
 
-  return [
-    // #general
-    {
-      id: 'seed-1',
-      channel: 'general',
-      authorId: 'pm',
-      text: 'Morning everyone! New week, new campaigns. Check the inbox for incoming briefs.',
-      timestamp: now - 7200000,
-      reactions: [],
-      isRead: true,
-    },
-    {
-      id: 'seed-2',
-      channel: 'general',
-      authorId: 'suit',
-      text: "Heard we might have a new brief coming in. Fingers crossed it's a fun one.",
-      timestamp: now - 6800000,
-      reactions: [],
-      isRead: true,
-    },
-    {
-      id: 'seed-3',
-      channel: 'general',
-      authorId: 'copywriter',
-      text: "Every brief is fun if you squint hard enough \u2014 like that time we compared insurance to a heist movie.",
-      timestamp: now - 6500000,
-      reactions: [{ emoji: '\uD83D\uDE02', count: 2 }],
-      isRead: true,
-    },
+  SEED_CHANNELS.forEach((channel, channelIdx) => {
+    const pool = getAmbientPool(channel);
+    const chainsWanted = channel === 'general' || channel === 'random' ? 1 + (Math.random() < 0.5 ? 1 : 0) : 1;
+    const picked: AmbientChain[] = [];
+    for (let n = 0; n < chainsWanted; n++) {
+      // Openers never feature Pat — Pat stays rare.
+      const c = pickUnseen(`pool:${channel}`, pool, ch => chainId(channel, ch), ch => !chainHasPat(ch) && !picked.includes(ch));
+      if (c) picked.push(c);
+    }
+    // Lay the chains out over the last couple of hours, oldest first.
+    let t = now - 7_200_000 + channelIdx * 600_000;
+    picked.forEach((c, ci) => {
+      c.messages.forEach((m, mi) => {
+        t += mi === 0 ? 900_000 + Math.random() * 600_000 : 60_000 + Math.random() * 180_000;
+        out.push({
+          id: `seed-${channel}-${ci}-${mi}`,
+          channel,
+          authorId: m.authorId,
+          text: m.text,
+          timestamp: Math.min(t, now - 60_000),
+          reactions: m.reactions ?? [],
+          isRead: true,
+          ...(m.memeData ? { memeData: m.memeData } : {}),
+          ...(m.tableData ? { tableData: m.tableData } : {}),
+          ...(m.imageUrl ? { imageUrl: m.imageUrl } : {}),
+        });
+      });
+    });
+  });
 
-    // #creative
-    {
-      id: 'seed-4',
-      channel: 'creative',
-      authorId: 'art-director',
-      text: 'Reorganized the asset library. If anyone touches my folder structure I will know.',
-      timestamp: now - 5400000,
-      reactions: [],
-      isRead: true,
-    },
-    {
-      id: 'seed-5',
-      channel: 'creative',
-      authorId: 'strategist',
-      text: "Sharing a trend report I put together. TL;DR: short-form is still king, but long-form is having a moment with Gen Z.",
-      timestamp: now - 5000000,
-      reactions: [{ emoji: '\uD83D\uDCCA', count: 1 }],
-      isRead: true,
-    },
-    {
-      id: 'seed-6',
-      channel: 'creative',
-      authorId: 'copywriter',
-      text: "Anyone else feel like every brief lately wants \"authentic but aspirational\"? That's just... all of advertising.",
-      timestamp: now - 4500000,
-      reactions: [],
-      isRead: true,
-    },
-
-    // #random
-    {
-      id: 'seed-7',
-      channel: 'random',
-      authorId: 'technologist',
-      text: "Built a Slack bot over the weekend that ranks our lunch orders by caloric density. You're welcome.",
-      timestamp: now - 4200000,
-      reactions: [{ emoji: '\uD83D\uDE02', count: 3 }],
-      isRead: true,
-    },
-    {
-      id: 'seed-8',
-      channel: 'random',
-      authorId: 'media',
-      text: 'the algorithm giveth and the algorithm taketh away',
-      timestamp: now - 3600000,
-      reactions: [],
-      isRead: true,
-    },
-    {
-      id: 'seed-9',
-      channel: 'random',
-      authorId: 'pm',
-      text: "Reminder: Friday standups are mandatory. Yes, even you, Jamie.",
-      timestamp: now - 3000000,
-      reactions: [],
-      isRead: true,
-    },
-    {
-      id: 'seed-10',
-      channel: 'random',
-      authorId: 'copywriter',
-      text: 'I will attend when the meeting has a three-act structure',
-      timestamp: now - 2800000,
-      reactions: [{ emoji: '\uD83D\uDE02', count: 1 }],
-      isRead: true,
-    },
-
-    // #food
-    {
-      id: 'seed-11',
-      channel: 'food',
-      authorId: 'technologist',
-      text: 'Built a caloric density ranker over the weekend. My sad desk salad scored a 2.1.',
-      timestamp: now - 4000000,
-      reactions: [{ emoji: '\uD83E\uDD57', count: 1 }],
-      isRead: true,
-    },
-    {
-      id: 'seed-12',
-      channel: 'food',
-      authorId: 'copywriter',
-      text: 'Cereal is soup. I will not be taking questions.',
-      timestamp: now - 3800000,
-      reactions: [{ emoji: '\uD83D\uDE31', count: 2 }, { emoji: '\uD83D\uDE20', count: 1 }],
-      isRead: true,
-    },
-    {
-      id: 'seed-13',
-      channel: 'food',
-      authorId: 'art-director',
-      text: 'Whoever microwaved fish yesterday \u2014 I know it was you, Sam.',
-      timestamp: now - 3500000,
-      reactions: [{ emoji: '\uD83D\uDCA8', count: 3 }],
-      isRead: true,
-    },
-
-    // #memes
-    {
-      id: 'seed-14',
-      channel: 'memes',
-      authorId: 'media',
-      text: 'This is us every Monday morning:',
-      timestamp: now - 3200000,
-      reactions: [{ emoji: '\uD83D\uDE02', count: 4 }],
-      isRead: true,
-      memeData: { template: 'drake', items: ['Reading the brief', 'Vibing the brief'] },
-    },
-    {
-      id: 'seed-15',
-      channel: 'memes',
-      authorId: 'technologist',
-      text: 'I made one of Morgan explaining color theory to a client',
-      timestamp: now - 3000000,
-      reactions: [],
-      isRead: true,
-      memeData: { template: 'quote', items: ['Morgan: "this blue is NOT that blue"', 'Client: "they look the same to me"'] },
-    },
-    {
-      id: 'seed-16',
-      channel: 'memes',
-      authorId: 'art-director',
-      text: 'Delete that immediately.',
-      timestamp: now - 2900000,
-      reactions: [{ emoji: '\uD83D\uDE02', count: 5 }],
-      isRead: true,
-    },
-
-    // #haiku
-    {
-      id: 'seed-17',
-      channel: 'haiku',
-      authorId: 'copywriter',
-      text: 'The brief said \u201Cedgy\u201D\nI wrote seventeen taglines\nAll got rejected',
-      timestamp: now - 2600000,
-      reactions: [{ emoji: '\uD83D\uDE22', count: 2 }],
-      isRead: true,
-    },
-    {
-      id: 'seed-18',
-      channel: 'haiku',
-      authorId: 'strategist',
-      text: 'Data says it works\nBut does the client feel it?\nThey do not feel it.',
-      timestamp: now - 2400000,
-      reactions: [{ emoji: '\uD83D\uDCCA', count: 1 }],
-      isRead: true,
-    },
-    {
-      id: 'seed-19',
-      channel: 'haiku',
-      authorId: 'pm',
-      text: 'Sprint ends tomorrow\nNothing is on track right now\nThis is my haiku',
-      timestamp: now - 2200000,
-      reactions: [{ emoji: '\uD83D\uDE05', count: 3 }],
-      isRead: true,
-    },
-  ];
+  return out;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -920,7 +774,7 @@ function getCampaignScoredPoorlyMessages(ctx: ChatEventContext, morale: MoraleLe
     high: `Every campaign teaches us something. Let\u2019s debrief and come back stronger.`,
     medium: `Let\u2019s regroup and figure out what we can learn from this one. We\u2019ll get the next one.`,
     low: `Let\u2019s regroup and figure out what we can learn from this one. We\u2019ll get the next one.`,
-    toxic: `I'm supposed to run a retro on this. But honestly? I can barely run myself right now.`,
+    toxic: `I'm supposed to run a retro on this. I can barely run myself right now.`,
     mutiny: `The retro for this one is simple: you can't get good work from a team that's given up.`,
   };
   messages.push({ channel: 'general', authorId: 'pm', text: pmPoorText[morale] });
